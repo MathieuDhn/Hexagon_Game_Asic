@@ -4,7 +4,12 @@
 // Inputs: ui_in[0] = counterclockwise, ui_in[1] = clockwise (active low).
 // ui_in[5] = invincibility (active high), can be changed during play.
 // Press either button to start; release both after losing, then press to retry.
-// V5: classic and spiral rings, optional camera rotation on ui_in[6].
+// V9: restore V7 sprite, robust raster anchoring; ui_in[7] = 2x2 detail mode.
+// Full detail is default; VGA timing, collision and game speed are unchanged.
+// Reverse camera direction OR swap background colors every 180..450 pixels
+// of obstacle travel (2..5 s initially, 0.75..1.875 s at maximum speed, at 60 Hz).
+// If rotation is disabled, the event always swaps the background.
+// Reuses the existing LFSR; events are updated only during vertical blanking.
 // Speed in quarter-pixels/frame: 6..16 (1.5..4 px/frame), +1 every 5 seconds.
 // uio_out: elapsed whole seconds (0..99). Clock: 25 MHz.
 
@@ -225,24 +230,76 @@ module tt_um_hexagon_vga (
     // Angle has 256 positions; one step/frame is about 84 degrees/second.
     // Coefficients are signed Q8 (1.0 = 256). No hardware multipliers.
     reg rotate_meta, rotate_sync;
+    reg fast_meta, fast_sync, fast_mode;
     reg rotation_active;
     reg [7:0] camera_angle;
+    reg camera_reverse;
+    reg background_swap;
+    // Count obstacle travel instead of seconds: each speed increase shortens
+    // both event types' expected real-time interval automatically.
+    reg [8:0] event_distance;
+    localparam [8:0] EVENT_DISTANCE_0 = 9'd180;
+    localparam [8:0] EVENT_DISTANCE_1 = 9'd270;
+    localparam [8:0] EVENT_DISTANCE_2 = 9'd360;
+    localparam [8:0] EVENT_DISTANCE_3 = 9'd450;
+    // Use two LFSR bits for the distance and another bit for the event type.
+    reg [8:0] random_distance;
+    always @* begin
+        case (lfsr[3:2])
+            2'd0: random_distance = EVENT_DISTANCE_0;
+            2'd1: random_distance = EVENT_DISTANCE_1;
+            2'd2: random_distance = EVENT_DISTANCE_2;
+            default: random_distance = EVENT_DISTANCE_3;
+        endcase
+    end
+    wire reverse_event = rotate_sync && lfsr[4];
     always @(posedge clk) begin
         if (!rst_n) begin
             rotate_meta <= 1'b0;
             rotate_sync <= 1'b0;
+            fast_meta <= 1'b0;
+            fast_sync <= 1'b0;
+            fast_mode <= 1'b0;
             rotation_active <= 1'b0;
             camera_angle <= 8'd0;
+            camera_reverse <= 1'b0;
+            background_swap <= 1'b0;
+            event_distance <= EVENT_DISTANCE_0;
         end else begin
             rotate_meta <= ui_in[6];
             rotate_sync <= rotate_meta;
+            fast_meta <= ui_in[7];
+            fast_sync <= fast_meta;
             // Only change angle in vertical blanking.
             if (frame_tick) begin
                 rotation_active <= rotate_sync;
+                fast_mode <= fast_sync;
                 if (!rotate_sync || ((state != PLAYING) && any_pressed && restart_armed))
                     camera_angle <= 8'd0;
                 else if (ena && state == PLAYING)
-                    camera_angle <= camera_angle + 8'd1;
+                    camera_angle <= camera_reverse ? camera_angle - 8'd1 : camera_angle + 8'd1;
+
+                // Restart with the original background and clockwise rotation.
+                // First event delay is also pseudo-random. No angle jump on reversal.
+                if (ena && ((state == WAITING) || (state == LOST)) &&
+                    any_pressed && restart_armed) begin
+                    camera_reverse <= 1'b0;
+                    background_swap <= 1'b0;
+                    event_distance <= random_distance;
+                end else if (ena && (state == PLAYING) &&
+                             (!collision || invincible)) begin
+                    // step is the shared integer radial displacement this frame.
+                    // No second speed counter or additional PRNG is needed.
+                    if (event_distance <= step) begin
+                        event_distance <= random_distance;
+                        if (reverse_event)
+                            camera_reverse <= !camera_reverse;
+                        else
+                            background_swap <= !background_swap;
+                    end else begin
+                        event_distance <= event_distance - step;
+                    end
+                end
             end
         end
     end
@@ -343,33 +400,46 @@ module tt_um_hexagon_vga (
     wire signed [18:0] origin_x = -((c <<< 8) + (c <<< 6)) - ((s <<< 8) - (s <<< 4));
     wire signed [18:0] origin_y =  ((s <<< 8) + (s <<< 6)) - ((c <<< 8) - (c <<< 4));
 
-    // Incremental raster transform: +c,-s per pixel; +s,+c per line.
-    // Re-anchor at (0,0) each frame and at x=0 each line.
+    // Counter-based visible area, independent of display_on latency.
+    // Re-anchor at x=0 even if the controller registers its blanking signal.
+    wire visible_xy = (h_count < 10'd640) && (v_count < 10'd480);
+    wire signed [18:0] dc = fast_mode ? (c <<< 1) : c;
+    wire signed [18:0] ds = fast_mode ? (s <<< 1) : s;
     reg signed [18:0] line_x, line_y, pixel_x, pixel_y;
-    wire signed [18:0] start_x = (v_count == 10'd0) ? origin_x : line_x + s;
-    wire signed [18:0] start_y = (v_count == 10'd0) ? origin_y : line_y + c;
+    // In 2x2 mode, odd scanlines reuse the preceding even line origin.
+    wire repeat_line = fast_mode && v_count[0];
+    wire signed [18:0] start_x = (v_count == 10'd0) ? origin_x :
+                                  repeat_line ? line_x : line_x + ds;
+    wire signed [18:0] start_y = (v_count == 10'd0) ? origin_y :
+                                  repeat_line ? line_y : line_y + dc;
     wire signed [18:0] rotated_x_q = (h_count == 10'd0) ? start_x : pixel_x;
     wire signed [18:0] rotated_y_q = (h_count == 10'd0) ? start_y : pixel_y;
     always @(posedge clk) begin
         if (!rst_n) begin
             line_x <= 19'sd0; line_y <= 19'sd0;
             pixel_x <= 19'sd0; pixel_y <= 19'sd0;
-        end else if (h_count == 10'd0) begin
-            line_x <= start_x; line_y <= start_y;
-            pixel_x <= start_x + c;
-            pixel_y <= start_y - s;
-        end else begin
-            pixel_x <= pixel_x + c;
-            pixel_y <= pixel_y - s;
+        end else if (rotation_active && (v_count < 10'd480)) begin
+            if (h_count == 10'd0) begin
+                line_x <= start_x; line_y <= start_y;
+                pixel_x <= fast_mode ? start_x : start_x + c;
+                pixel_y <= fast_mode ? start_y : start_y - s;
+            end else if ((h_count < 10'd640) && (!fast_mode || h_count[0])) begin
+                pixel_x <= pixel_x + dc;
+                pixel_y <= pixel_y - ds;
+            end
         end
     end
 
-    // All playfield geometry, including the player, uses the same transform.
-    // The HUD continues to use h_count/v_count and never rotates.
-    wire signed [10:0] raw_x = $signed({1'b0, h_count}) - 11'sd320;
-    wire signed [10:0] raw_y = $signed({1'b0, v_count}) - 11'sd240;
-    wire signed [10:0] x = rotation_active ? $signed(rotated_x_q[18:8]) : raw_x;
-    wire signed [10:0] y = rotation_active ? $signed(rotated_y_q[18:8]) : raw_y;
+    // V7 geometry and signed sprite widths retained. Keep inactive coordinates
+    // stable during blanking. In lightweight mode sample a 2x2 pixel block.
+    wire [9:0] sample_h = {h_count[9:1], h_count[0] & !fast_mode};
+    wire [9:0] sample_v = {v_count[9:1], v_count[0] & !fast_mode};
+    wire signed [10:0] raw_x = $signed({1'b0, sample_h}) - 11'sd320;
+    wire signed [10:0] raw_y = $signed({1'b0, sample_v}) - 11'sd240;
+    wire signed [10:0] x = !visible_xy ? 11'sd0 :
+                           rotation_active ? $signed(rotated_x_q[18:8]) : raw_x;
+    wire signed [10:0] y = !visible_xy ? 11'sd0 :
+                           rotation_active ? $signed(rotated_y_q[18:8]) : raw_y;
     wire [10:0] ax = (x < 11'sd0) ? $unsigned(-x) : $unsigned(x);
     wire [10:0] ay = (y < 11'sd0) ? $unsigned(-y) : $unsigned(y);
     // Approximate sqrt(3) by 1.75 using shifts, not a multiplier.
@@ -471,7 +541,7 @@ module tt_um_hexagon_vga (
     // RGB 2 bits per channel, generated directly from geometry each pixel.
     reg [1:0] red, green, blue;
     always @(posedge clk) begin
-        if (!rst_n || !ena || !bright) begin
+        if (!rst_n || !ena || !visible_xy) begin
             {red,green,blue} <= 6'b000000;
         end else if (digit_pixel) begin
             {red,green,blue} <= 6'b111111;
@@ -481,7 +551,7 @@ module tt_um_hexagon_vga (
             {red,green,blue} <= invincible ? 6'b001111 : 6'b111110;
         end else if (hub || obstacle) begin
             {red,green,blue} <= (state == LOST) ? 6'b110000 : 6'b111000;
-        end else if (sector[0]) begin
+        end else if (sector[0] ^ background_swap) begin
             {red,green,blue} <= 6'b010000;
         end else begin
             {red,green,blue} <= 6'b010100;
@@ -498,5 +568,5 @@ module tt_um_hexagon_vga (
                      vs_q, blue[1], green[1], red[1]};
     assign uio_out = score;
     assign uio_oe = 8'hFF;
-    wire _unused_ok = &{1'b0, ui_in[7], ui_in[4:2], rotated_x_q[7:0], rotated_y_q[7:0], uio_in};
+    wire _unused_ok = &{1'b0, bright, ui_in[4:2], rotated_x_q[7:0], rotated_y_q[7:0], uio_in};
 endmodule

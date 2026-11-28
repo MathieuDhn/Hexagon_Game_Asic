@@ -23,8 +23,15 @@ module tb ();
   wire [7:0] uio_out;
   wire [7:0] uio_oe;
 
-  // Replace tt_um_example with your module name:
-  tt_um_example user_project (
+  // Convenience VGA taps (TinyVGA PMOD pinout)
+  wire hsync = uo_out[7];
+  wire vsync = uo_out[3];
+  wire [1:0] red   = {uo_out[0], uo_out[4]};
+  wire [1:0] green = {uo_out[1], uo_out[5]};
+  wire [1:0] blue  = {uo_out[2], uo_out[6]};
+
+  // Design under test:
+  tt_um_hexagon_vga user_project (
       .ui_in  (ui_in),    // Dedicated inputs
       .uo_out (uo_out),   // Dedicated outputs
       .uio_in (uio_in),   // IOs: Input path

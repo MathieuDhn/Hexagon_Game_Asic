@@ -2,7 +2,10 @@
 // Uses the standalone VGA controller in this project.
 // Tiny Tapeout pin interface inspired by Daniel Robinson (Cutout1).
 // Inputs: ui_in[0] = counterclockwise, ui_in[1] = clockwise (active low).
+// ui_in[5] = invincibility (active high), can be changed during play.
 // Press either button to start; release both after losing, then press to retry.
+// Eight obstacle patterns, selected by LFSR in groups of three walls.
+// Speed in quarter-pixels/frame: 4..16 (1..4 px/frame), +1 every 5 seconds.
 // uio_out: elapsed whole seconds (0..99). Clock: 25 MHz.
 
 module tt_um_hexagon_vga (
@@ -21,13 +24,18 @@ module tt_um_hexagon_vga (
 
     // Synchronize the active-low external buttons to the pixel clock.
     reg [1:0] buttons_meta, buttons;
+    reg invincible_meta, invincible;
     always @(posedge clk) begin
         if (!rst_n) begin
             buttons_meta <= 2'b11;
             buttons <= 2'b11;
+            invincible_meta <= 1'b0;
+            invincible <= 1'b0;
         end else begin
             buttons_meta <= ui_in[1:0];
             buttons <= buttons_meta;
+            invincible_meta <= ui_in[5];
+            invincible <= invincible_meta;
         end
     end
     wire left_pressed = !buttons[0];
@@ -41,7 +49,16 @@ module tt_um_hexagon_vga (
     reg restart_armed;
     reg [4:0] player_pos;
     reg [8:0] wall0, wall1, wall2;
-    reg [2:0] gap0, gap1, gap2;
+    // A set bit means the corresponding 60-degree sector contains a wall.
+    reg [5:0] mask0, mask1, mask2;
+    reg [2:0] pattern_kind, pattern_sector;
+    reg [1:0] pattern_phase;
+    reg spiral_reverse;
+    // Q2 fixed-point speed; the fractional accumulator preserves subpixel steps.
+    localparam [4:0] START_SPEED_Q = 5'd4;
+    localparam [4:0] MAX_SPEED_Q = 5'd16;
+    reg [4:0] speed_q;
+    reg [1:0] speed_phase;
     reg [7:0] lfsr;
     reg [7:0] score;
     reg [5:0] frame_count;
@@ -71,27 +88,79 @@ module tt_um_hexagon_vga (
     endfunction
 
     wire [2:0] next_sector = orbit_sector(next_pos);
-    wire [2:0] speed = (score >= 8'd30) ? 3'd4 :
-                       (score >= 8'd10) ? 3'd3 : 3'd2;
-    wire [8:0] step = {6'b0, speed};
-    wire [8:0] next_wall0 = (wall0 <= step) ? 9'd300 : wall0 - step;
-    wire [8:0] next_wall1 = (wall1 <= step) ? 9'd300 : wall1 - step;
-    wire [8:0] next_wall2 = (wall2 <= step) ? 9'd300 : wall2 - step;
-    wire [2:0] random_gap = (lfsr[2:0] >= 3'd6) ? lfsr[2:0] - 3'd6 : lfsr[2:0];
+    // Shared speed for all rings, maintaining their radial separation.
+    wire [5:0] speed_sum = {1'b0, speed_q} + {4'b0, speed_phase};
+    wire [8:0] step = {5'b0, speed_sum[5:2]};
+    wire spawn0 = (wall0 <= step);
+    wire spawn1 = (wall1 <= step);
+    wire spawn2 = (wall2 <= step);
+    wire spawn = spawn0 | spawn1 | spawn2;
+    // Preserve overshoot at wrap to keep rings exactly 100 pixels apart.
+    wire [8:0] next_wall0 = spawn0 ? (9'd300 + wall0 - step) : wall0 - step;
+    wire [8:0] next_wall1 = spawn1 ? (9'd300 + wall1 - step) : wall1 - step;
+    wire [8:0] next_wall2 = spawn2 ? (9'd300 + wall2 - step) : wall2 - step;
 
-    // Walls have thickness 12. Player occupies approximately r = 51..65.
-    // Collision uses a radial margin and the player's center sector.
-    function hits;
-        input [8:0] radius;
-        input [2:0] gap;
-        input [2:0] sector;
+    // Random sector 0..5; all eight pattern IDs are valid.
+    wire [2:0] random_sector = (lfsr[2:0] >= 3'd6) ?
+                                lfsr[2:0] - 3'd6 : lfsr[2:0];
+    wire [2:0] random_pattern = lfsr[5:3];
+
+    function [5:0] rotate_mask;
+        input [5:0] base;
+        input [2:0] angle;
         begin
-            hits = (radius >= 9'd39) && (radius <= 9'd65) && (sector != gap);
+            case (angle)
+                3'd0: rotate_mask = base;
+                3'd1: rotate_mask = {base[4:0],base[5]};
+                3'd2: rotate_mask = {base[3:0],base[5:4]};
+                3'd3: rotate_mask = {base[2:0],base[5:3]};
+                3'd4: rotate_mask = {base[1:0],base[5:2]};
+                3'd5: rotate_mask = {base[0],base[5:1]};
+                default: rotate_mask = base;
+            endcase
         end
     endfunction
-    wire collision = hits(next_wall0, gap0, next_sector) |
-                     hits(next_wall1, gap1, next_sector) |
-                     hits(next_wall2, gap2, next_sector);
+
+    // One small mask generator shared by all three ring slots.
+    reg [5:0] base_mask;
+    always @* begin
+        case (pattern_kind)
+            3'd0: base_mask = 6'b111110; // single gap
+            3'd1: base_mask = 6'b111100; // two neighboring gaps
+            3'd2: base_mask = 6'b110110; // opposite gaps
+            3'd3: base_mask = 6'b101010; // alternating walls/gaps
+            3'd4: base_mask = 6'b000011; // only two adjacent walls
+            3'd5: base_mask = 6'b111110; // spiral (angle changes each ring)
+            3'd6: base_mask = 6'b111110; // zigzag (angle alternates)
+            3'd7: begin                 // funnel (3, 2, then 1 gap)
+                case (pattern_phase)
+                    2'd0: base_mask = 6'b111000;
+                    2'd1: base_mask = 6'b111100;
+                    default: base_mask = 6'b111110;
+                endcase
+            end
+            default: base_mask = 6'b111110;
+        endcase
+    end
+    wire [5:0] new_mask = rotate_mask(base_mask, pattern_sector);
+    wire [2:0] sector_plus1 = (pattern_sector == 3'd5) ? 3'd0 : pattern_sector + 3'd1;
+    wire [2:0] sector_minus1 = (pattern_sector == 3'd0) ? 3'd5 : pattern_sector - 3'd1;
+    wire [2:0] sector_plus2 = (pattern_sector >= 3'd4) ? pattern_sector - 3'd4 : pattern_sector + 3'd2;
+    wire [2:0] sector_minus2 = (pattern_sector < 3'd2) ? pattern_sector + 3'd4 : pattern_sector - 3'd2;
+
+    // Walls have thickness 12. Preserve the original center-sector collision
+    // model, with radial margin. The same mask is used for drawing and hits.
+    function hits;
+        input [8:0] radius;
+        input [5:0] wall_mask;
+        input [2:0] sector;
+        begin
+            hits = (radius >= 9'd39) && (radius <= 9'd65) && wall_mask[sector];
+        end
+    endfunction
+    wire collision = hits(next_wall0, mask0, next_sector) |
+                     hits(next_wall1, mask1, next_sector) |
+                     hits(next_wall2, mask2, next_sector);
 
     always @(posedge clk) begin
         if (!rst_n) begin
@@ -99,7 +168,15 @@ module tt_um_hexagon_vga (
             restart_armed <= 1'b0;
             player_pos <= 5'd0;
             wall0 <= 9'd140; wall1 <= 9'd240; wall2 <= 9'd340;
-            gap0 <= 3'd1; gap1 <= 3'd4; gap2 <= 3'd0;
+            mask0 <= 6'b111101; // initial single gap at sector 1
+            mask1 <= 6'b001111; // two adjacent gaps at sectors 4,5
+            mask2 <= 6'b101010; // alternating gaps
+            pattern_kind <= 3'd5; // first recycled group is a spiral
+            pattern_sector <= 3'd2;
+            pattern_phase <= 2'd0;
+            spiral_reverse <= 1'b0;
+            speed_q <= START_SPEED_Q;
+            speed_phase <= 2'd0;
             lfsr <= 8'hA7;
             score <= 8'd0;
             frame_count <= 6'd0;
@@ -114,7 +191,15 @@ module tt_um_hexagon_vga (
                         restart_armed <= 1'b0;
                         player_pos <= 5'd0;
                         wall0 <= 9'd140; wall1 <= 9'd240; wall2 <= 9'd340;
-                        gap0 <= 3'd1; gap1 <= 3'd4; gap2 <= 3'd0;
+                        mask0 <= 6'b111101; // initial single gap at sector 1
+                        mask1 <= 6'b001111; // two adjacent gaps at sectors 4,5
+                        mask2 <= 6'b101010; // alternating gaps
+                        pattern_kind <= 3'd5; // first recycled group is a spiral
+                        pattern_sector <= 3'd2;
+                        pattern_phase <= 2'd0;
+                        spiral_reverse <= 1'b0;
+                        speed_q <= START_SPEED_Q;
+                        speed_phase <= 2'd0;
                         score <= 8'd0;
                         frame_count <= 6'd0;
                         tens <= 4'd0; ones <= 4'd0;
@@ -123,16 +208,36 @@ module tt_um_hexagon_vga (
                 PLAYING: begin
                     player_pos <= next_pos;
                     wall0 <= next_wall0; wall1 <= next_wall1; wall2 <= next_wall2;
-                    if (wall0 <= step) gap0 <= random_gap;
-                    if (wall1 <= step) gap1 <= random_gap;
-                    if (wall2 <= step) gap2 <= random_gap;
-                    if (collision) begin
+                    speed_phase <= speed_sum[1:0];
+                    if (spawn0) mask0 <= new_mask;
+                    if (spawn1) mask1 <= new_mask;
+                    if (spawn2) mask2 <= new_mask;
+                    if (spawn) begin
+                        if (pattern_phase == 2'd2) begin
+                            pattern_phase <= 2'd0;
+                            pattern_kind <= random_pattern;
+                            pattern_sector <= random_sector;
+                            spiral_reverse <= lfsr[6];
+                        end else begin
+                            pattern_phase <= pattern_phase + 2'd1;
+                            case (pattern_kind)
+                                3'd5: pattern_sector <= spiral_reverse ? sector_minus1 : sector_plus1;
+                                3'd6: pattern_sector <= (pattern_phase == 2'd0) ? sector_plus2 : sector_minus2;
+                                3'd7: pattern_sector <= pattern_sector; // keep funnel aligned
+                                default: pattern_sector <= random_sector;
+                            endcase
+                        end
+                    end
+                    if (collision && !invincible) begin
                         state <= LOST;
                         restart_armed <= 1'b0;
                     end else if (frame_count == 6'd59) begin
                         frame_count <= 6'd0;
                         if (score < 8'd99) begin
                             score <= score + 8'd1;
+                            // +0.25 px/frame each 5 seconds, up to 4 px/frame.
+                            if ((ones == 4'd4 || ones == 4'd9) && speed_q < MAX_SPEED_Q)
+                                speed_q <= speed_q + 5'd1;
                             if (ones == 4'd9) begin
                                 ones <= 4'd0;
                                 tens <= tens + 4'd1;
@@ -162,9 +267,9 @@ module tt_um_hexagon_vga (
     end
 
     wire hub = (radius >= 11'd36) && (radius <= 11'd40);
-    wire obstacle = ((radius >= {2'b0,wall0}) && (radius < {2'b0,wall0}+11'd12) && (sector != gap0)) |
-                    ((radius >= {2'b0,wall1}) && (radius < {2'b0,wall1}+11'd12) && (sector != gap1)) |
-                    ((radius >= {2'b0,wall2}) && (radius < {2'b0,wall2}+11'd12) && (sector != gap2));
+    wire obstacle = ((radius >= {2'b0,wall0}) && (radius < {2'b0,wall0}+11'd12) && mask0[sector]) |
+                    ((radius >= {2'b0,wall1}) && (radius < {2'b0,wall1}+11'd12) && mask1[sector]) |
+                    ((radius >= {2'b0,wall2}) && (radius < {2'b0,wall2}+11'd12) && mask2[sector]);
 
     // Lookup the player center. No sin/cos, division, or large ROM needed.
     reg signed [10:0] px, py;
@@ -256,7 +361,7 @@ module tt_um_hexagon_vga (
         end else if (hud_area) begin
             {red,green,blue} <= 6'b000000;
         end else if (player_pixel) begin
-            {red,green,blue} <= 6'b111110;
+            {red,green,blue} <= invincible ? 6'b001111 : 6'b111110;
         end else if (hub || obstacle) begin
             {red,green,blue} <= (state == LOST) ? 6'b110000 : 6'b111000;
         end else if (sector[0]) begin
@@ -276,5 +381,5 @@ module tt_um_hexagon_vga (
                      vs_q, blue[1], green[1], red[1]};
     assign uio_out = score;
     assign uio_oe = 8'hFF;
-    wire _unused_ok = &{1'b0, ui_in[7:2], uio_in};
+    wire _unused_ok = &{1'b0, ui_in[7:6], ui_in[4:2], uio_in};
 endmodule

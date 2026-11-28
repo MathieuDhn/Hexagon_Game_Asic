@@ -11,7 +11,9 @@
 // If rotation is disabled, the event always swaps the background.
 // Reuses the existing LFSR; events are updated only during vertical blanking.
 // Speed in quarter-pixels/frame: 6..16 (1.5..4 px/frame), +1 every 5 seconds.
-// uio_out: elapsed whole seconds (0..99). Clock: 25 MHz.
+// V11: one point per recycled obstacle, up to 999 points on screen.
+// uio_out: binary obstacle score, saturating at 255. Clock: 25 MHz.
+// Assumes 800 x 525 pixel clocks/frame (16.8 ms at 25 MHz).
 
 module tt_um_hexagon_vga (
     input wire [7:0] ui_in,
@@ -67,8 +69,12 @@ module tt_um_hexagon_vga (
     reg [1:0] speed_phase;
     reg [7:0] lfsr;
     reg [7:0] score;
-    reg [5:0] frame_count;
-    reg [3:0] tens, ones;
+    // Difficulty is independent of the obstacle score.
+    // One frame = 21 * 0.8 ms; five seconds = 6250 * 0.8 ms.
+    reg [12:0] difficulty_phase;
+    wire [12:0] difficulty_sum = difficulty_phase + 13'd21;
+    reg [3:0] hundreds, tens, ones;
+    wire score_full = (hundreds == 4'd9) && (tens == 4'd9) && (ones == 4'd9);
 
     // 24 locations on a hexagonal orbit; screen Y increases downwards.
     reg [4:0] next_pos;
@@ -157,8 +163,8 @@ module tt_um_hexagon_vga (
             speed_phase <= 2'd0;
             lfsr <= 8'hA7;
             score <= 8'd0;
-            frame_count <= 6'd0;
-            tens <= 4'd0; ones <= 4'd0;
+            difficulty_phase <= 13'd0;
+            hundreds <= 4'd0; tens <= 4'd0; ones <= 4'd0;
         end else if (frame_tick && ena) begin
             lfsr <= {lfsr[6:0], lfsr[7] ^ lfsr[5] ^ lfsr[4] ^ lfsr[3]};
             case (state)
@@ -179,8 +185,8 @@ module tt_um_hexagon_vga (
                         speed_q <= START_SPEED_Q;
                         speed_phase <= 2'd0;
                         score <= 8'd0;
-                        frame_count <= 6'd0;
-                        tens <= 4'd0; ones <= 4'd0;
+                        difficulty_phase <= 13'd0;
+                        hundreds <= 4'd0; tens <= 4'd0; ones <= 4'd0;
                     end
                 end
                 PLAYING: begin
@@ -204,22 +210,33 @@ module tt_um_hexagon_vga (
                                 pattern_sector <= random_sector;
                         end
                     end
+                    // Fatal collisions take priority: no point on a fatal frame.
                     if (collision && !invincible) begin
                         state <= LOST;
                         restart_armed <= 1'b0;
-                    end else if (frame_count == 6'd59) begin
-                        frame_count <= 6'd0;
-                        if (score < 8'd99) begin
-                            score <= score + 8'd1;
-                            // +0.25 px/frame each 5 seconds, up to 4 px/frame.
-                            if ((ones == 4'd4 || ones == 4'd9) && speed_q < MAX_SPEED_Q)
-                                speed_q <= speed_q + 5'd1;
-                            if (ones == 4'd9) begin
-                                ones <= 4'd0;
-                                tens <= tens + 4'd1;
-                            end else ones <= ones + 4'd1;
+                    end else begin
+                        // Rings are separated by 100 px and step <= 4 px:
+                        // at most one ring can be recycled in a frame.
+                        if (spawn) begin
+                            if (score != 8'hFF) score <= score + 8'd1;
+                            if (!score_full) begin
+                                if (ones == 4'd9) begin
+                                    ones <= 4'd0;
+                                    if (tens == 4'd9) begin
+                                        tens <= 4'd0;
+                                        hundreds <= hundreds + 4'd1;
+                                    end else tens <= tens + 4'd1;
+                                end else ones <= ones + 4'd1;
+                            end
                         end
-                    end else frame_count <= frame_count + 6'd1;
+                        // Keep the original +0.25 px/frame every five seconds.
+                        if (speed_q < MAX_SPEED_Q) begin
+                            if (difficulty_sum >= 13'd6250) begin
+                                difficulty_phase <= difficulty_sum - 13'd6250;
+                                speed_q <= speed_q + 5'd1;
+                            end else difficulty_phase <= difficulty_sum;
+                        end
+                    end
                 end
                 default: state <= WAITING;
             endcase
@@ -509,7 +526,7 @@ module tt_um_hexagon_vga (
     wire player_pixel = (forward >= -13'sd7) && (forward <= 13'sd7) &&
                         (side_mag <= ((13'sd7 - forward) >>> 1));
 
-    // Two seven-segment digits in the upper-right corner (whole seconds).
+    // Three seven-segment positions: integer obstacle score.
     function [6:0] segments;
         input [3:0] digit;
         begin
@@ -523,20 +540,30 @@ module tt_um_hexagon_vga (
             endcase
         end
     endfunction
-    wire hud_area = (h_count >= 10'd572) && (h_count < 10'd628) &&
+    // Three 32-pixel slots aligned to powers of two: no division or muxed
+    // coordinate subtraction. Blank leading zeroes; keep the units digit.
+    wire hud_area = (h_count >= 10'd544) && (h_count < 10'd640) &&
                     (v_count >= 10'd12) && (v_count < 10'd48);
-    wire hud_ones = (h_count >= 10'd600);
-    wire [9:0] hx = h_count - (hud_ones ? 10'd600 : 10'd572);
-    wire [9:0] hy = v_count - 10'd12;
-    wire [6:0] seg = segments(hud_ones ? ones : tens);
+    wire [4:0] hx = h_count[4:0];
+    wire [5:0] hy = v_count[5:0] - 6'd12;
+    reg [3:0] hud_digit;
+    always @* begin
+        case (h_count[6:5])
+            2'd1: hud_digit = (hundreds == 4'd0) ? 4'd15 : hundreds;
+            2'd2: hud_digit = ((hundreds == 4'd0) && (tens == 4'd0)) ? 4'd15 : tens;
+            2'd3: hud_digit = ones;
+            default: hud_digit = 4'd15;
+        endcase
+    end
+    wire [6:0] seg = segments(hud_digit);
     wire digit_pixel = hud_area && (
-        (seg[6] && hx>=10'd4 && hx<10'd20 && hy<10'd4) |
-        (seg[5] && hx>=10'd20 && hx<10'd24 && hy>=10'd4 && hy<10'd16) |
-        (seg[4] && hx>=10'd20 && hx<10'd24 && hy>=10'd20 && hy<10'd32) |
-        (seg[3] && hx>=10'd4 && hx<10'd20 && hy>=10'd32 && hy<10'd36) |
-        (seg[2] && hx<10'd4 && hy>=10'd20 && hy<10'd32) |
-        (seg[1] && hx<10'd4 && hy>=10'd4 && hy<10'd16) |
-        (seg[0] && hx>=10'd4 && hx<10'd20 && hy>=10'd16 && hy<10'd20));
+        (seg[6] && hx>=5'd4 && hx<5'd20 && hy<6'd4) |
+        (seg[5] && hx>=5'd20 && hx<5'd24 && hy>=6'd4 && hy<6'd16) |
+        (seg[4] && hx>=5'd20 && hx<5'd24 && hy>=6'd20 && hy<6'd32) |
+        (seg[3] && hx>=5'd4 && hx<5'd20 && hy>=6'd32 && hy<6'd36) |
+        (seg[2] && hx<5'd4 && hy>=6'd20 && hy<6'd32) |
+        (seg[1] && hx<5'd4 && hy>=6'd4 && hy<6'd16) |
+        (seg[0] && hx>=5'd4 && hx<5'd20 && hy>=6'd16 && hy<6'd20));
 
     // RGB 2 bits per channel, generated directly from geometry each pixel.
     reg [1:0] red, green, blue;
@@ -544,7 +571,7 @@ module tt_um_hexagon_vga (
         if (!rst_n || !ena || !visible_xy) begin
             {red,green,blue} <= 6'b000000;
         end else if (digit_pixel) begin
-            {red,green,blue} <= 6'b111111;
+            {red,green,blue} <= (state == LOST) ? 6'b110000 : 6'b111111;
         end else if (hud_area) begin
             {red,green,blue} <= 6'b000000;
         end else if (player_pixel) begin

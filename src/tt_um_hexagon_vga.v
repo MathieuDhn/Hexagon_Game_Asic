@@ -52,20 +52,20 @@ module tt_um_hexagon_vga (
     always @* begin
         next_pos = player_pos;
         if (left_pressed && !right_pressed)
-            next_pos = (player_pos == 0) ? 5'd23 : player_pos - 5'd1;
+            next_pos = (player_pos == 5'd0) ? 5'd23 : player_pos - 5'd1;
         else if (right_pressed && !left_pressed)
-            next_pos = (player_pos == 23) ? 5'd0 : player_pos + 5'd1;
+            next_pos = (player_pos == 5'd23) ? 5'd0 : player_pos + 5'd1;
     end
 
     // Returns the six wall sectors, aligned with the 24 orbit locations.
     function [2:0] orbit_sector;
         input [4:0] pos;
         begin
-            if (pos <= 2 || pos >= 22) orbit_sector = 3'd0;
-            else if (pos <= 6)        orbit_sector = 3'd1;
-            else if (pos <= 9)        orbit_sector = 3'd2;
-            else if (pos <= 14)       orbit_sector = 3'd3;
-            else if (pos <= 17)       orbit_sector = 3'd4;
+            if (pos <= 5'd2 || pos >= 5'd22) orbit_sector = 3'd0;
+            else if (pos <= 5'd6)        orbit_sector = 3'd1;
+            else if (pos <= 5'd9)        orbit_sector = 3'd2;
+            else if (pos <= 5'd14)       orbit_sector = 3'd3;
+            else if (pos <= 5'd17)       orbit_sector = 3'd4;
             else                      orbit_sector = 3'd5;
         end
     endfunction
@@ -148,17 +148,17 @@ module tt_um_hexagon_vga (
     // Pixel coordinates relative to the center of the visible screen.
     wire signed [10:0] x = $signed({1'b0, h_count}) - 11'sd320;
     wire signed [10:0] y = $signed({1'b0, v_count}) - 11'sd240;
-    wire [10:0] ax = (x < 0) ? $unsigned(-x) : $unsigned(x);
-    wire [10:0] ay = (y < 0) ? $unsigned(-y) : $unsigned(y);
+    wire [10:0] ax = (x < 11'sd0) ? $unsigned(-x) : $unsigned(x);
+    wire [10:0] ay = (y < 11'sd0) ? $unsigned(-y) : $unsigned(y);
     // Approximate sqrt(3) by 1.75 using shifts, not a multiplier.
     // r = max(|x|, (|x| + 1.75*|y|)/2).
     wire [10:0] diagonal = (ax + ay + (ay >> 1) + (ay >> 2)) >> 1;
     wire [10:0] radius = (ax >= diagonal) ? ax : diagonal;
     reg [2:0] sector;
     always @* begin
-        if (ax >= diagonal) sector = (x < 0) ? 3'd3 : 3'd0;
-        else if (y >= 0) sector = (x < 0) ? 3'd2 : 3'd1;
-        else sector = (x < 0) ? 3'd4 : 3'd5;
+        if (ax >= diagonal) sector = (x < 11'sd0) ? 3'd3 : 3'd0;
+        else if (y >= 11'sd0) sector = (x < 11'sd0) ? 3'd2 : 3'd1;
+        else sector = (x < 11'sd0) ? 3'd4 : 3'd5;
     end
 
     wire hub = (radius >= 11'd36) && (radius <= 11'd40);
@@ -199,8 +199,9 @@ module tt_um_hexagon_vga (
     end
 
     // Small outward-facing triangular sprite, using only add/subtract/compare.
-    wire signed [11:0] sx = x - px;
-    wire signed [11:0] sy = y - py;
+    // Extend operands explicitly before signed arithmetic (Verilator lint).
+    wire signed [12:0] sx = $signed({{2{x[10]}}, x}) - $signed({{2{px[10]}}, px});
+    wire signed [12:0] sy = $signed({{2{y[10]}}, y}) - $signed({{2{py[10]}}, py});
     reg signed [12:0] forward, side;
     always @* begin
         case (orbit_sector(player_pos))
@@ -212,7 +213,7 @@ module tt_um_hexagon_vga (
             default: begin forward=sx-sy; side=sx+sy; end
         endcase
     end
-    wire signed [12:0] side_mag = (side < 0) ? -side : side;
+    wire signed [12:0] side_mag = (side < 13'sd0) ? -side : side;
     wire player_pixel = (forward >= -13'sd7) && (forward <= 13'sd7) &&
                         (side_mag <= ((13'sd7 - forward) >>> 1));
 
@@ -221,11 +222,11 @@ module tt_um_hexagon_vga (
         input [3:0] digit;
         begin
             case (digit)
-                0: segments=7'b1111110; 1: segments=7'b0110000;
-                2: segments=7'b1101101; 3: segments=7'b1111001;
-                4: segments=7'b0110011; 5: segments=7'b1011011;
-                6: segments=7'b1011111; 7: segments=7'b1110000;
-                8: segments=7'b1111111; 9: segments=7'b1111011;
+                4'd0: segments=7'b1111110; 4'd1: segments=7'b0110000;
+                4'd2: segments=7'b1101101; 4'd3: segments=7'b1111001;
+                4'd4: segments=7'b0110011; 4'd5: segments=7'b1011011;
+                4'd6: segments=7'b1011111; 4'd7: segments=7'b1110000;
+                4'd8: segments=7'b1111111; 4'd9: segments=7'b1111011;
                 default: segments=7'b0000000;
             endcase
         end
@@ -237,18 +238,18 @@ module tt_um_hexagon_vga (
     wire [9:0] hy = v_count - 10'd12;
     wire [6:0] seg = segments(hud_ones ? ones : tens);
     wire digit_pixel = hud_area && (
-        (seg[6] && hx>=4 && hx<20 && hy<4) |
-        (seg[5] && hx>=20 && hx<24 && hy>=4 && hy<16) |
-        (seg[4] && hx>=20 && hx<24 && hy>=20 && hy<32) |
-        (seg[3] && hx>=4 && hx<20 && hy>=32 && hy<36) |
-        (seg[2] && hx<4 && hy>=20 && hy<32) |
-        (seg[1] && hx<4 && hy>=4 && hy<16) |
-        (seg[0] && hx>=4 && hx<20 && hy>=16 && hy<20));
+        (seg[6] && hx>=10'd4 && hx<10'd20 && hy<10'd4) |
+        (seg[5] && hx>=10'd20 && hx<10'd24 && hy>=10'd4 && hy<10'd16) |
+        (seg[4] && hx>=10'd20 && hx<10'd24 && hy>=10'd20 && hy<10'd32) |
+        (seg[3] && hx>=10'd4 && hx<10'd20 && hy>=10'd32 && hy<10'd36) |
+        (seg[2] && hx<10'd4 && hy>=10'd20 && hy<10'd32) |
+        (seg[1] && hx<10'd4 && hy>=10'd4 && hy<10'd16) |
+        (seg[0] && hx>=10'd4 && hx<10'd20 && hy>=10'd16 && hy<10'd20));
 
     // RGB 2 bits per channel, generated directly from geometry each pixel.
     reg [1:0] red, green, blue;
     always @(posedge clk) begin
-        if (!rst_n || !ena || h_count >= 10'd640 || v_count >= 10'd480) begin
+        if (!rst_n || !ena || !bright) begin
             {red,green,blue} <= 6'b000000;
         end else if (digit_pixel) begin
             {red,green,blue} <= 6'b111111;
@@ -275,4 +276,5 @@ module tt_um_hexagon_vga (
                      vs_q, blue[1], green[1], red[1]};
     assign uio_out = score;
     assign uio_oe = 8'hFF;
+    wire _unused_ok = &{1'b0, ui_in[7:2], uio_in};
 endmodule

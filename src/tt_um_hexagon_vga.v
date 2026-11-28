@@ -406,44 +406,79 @@ module tt_um_hexagon_vga (
         end
     endfunction
 
-    wire signed [9:0] sin_coeff = sin_q8(camera_angle);
-    wire signed [9:0] cos_coeff = sin_q8(camera_angle + 8'd64);
-    wire signed [18:0] s = {{9{sin_coeff[9]}}, sin_coeff};
-    wire signed [18:0] c = {{9{cos_coeff[9]}}, cos_coeff};
+    // Rotation coefficients are registers loaded from a single sine table
+    // during vertical blanking (camera_angle only changes at frame_tick, v=490).
+    // The table input is camera_angle + k*64 (only bits [7:6] change):
+    //   k=0: sin, k=1: cos, k=2: -sin, k=3: -cos.
+    reg signed [9:0] c_reg, s_reg;
+    reg [1:0] lut_k;
+    always @* begin
+        case (v_count[1:0])
+            2'd3:    lut_k = h_count[0] ? 2'd2 : 2'd3;  // v=491: -s, -c
+            2'd1:    lut_k = h_count[0] ? 2'd1 : 2'd2;  // v=493:  c, -s
+            default: lut_k = h_count[0] ? 2'd0 : 2'd1;  // v=494:  s,  c
+        endcase
+    end
+    wire signed [9:0] lut_out = sin_q8({camera_angle[7:6] + lut_k, camera_angle[5:0]});
+    wire coeff_line = (v_count == 10'd491) || (v_count == 10'd493) || (v_count == 10'd494);
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            c_reg <= 10'sd256; s_reg <= 10'sd0;
+        end else if (coeff_line && (h_count[9:1] == 9'd0)) begin
+            if (h_count[0]) s_reg <= lut_out;
+            else            c_reg <= lut_out;
+        end
+    end
+    wire signed [18:0] s = {{9{s_reg[9]}}, s_reg};
+    wire signed [18:0] c = {{9{c_reg[9]}}, c_reg};
 
     // x' = c*x + s*y, y' = -s*x + c*y (Q8).
-    // At the upper left corner, x=-320 and y=-240.
-    // 320 = 256+64; 240 = 256-16.
-    wire signed [18:0] origin_x = -((c <<< 8) + (c <<< 6)) - ((s <<< 8) - (s <<< 4));
-    wire signed [18:0] origin_y =  ((s <<< 8) + (s <<< 6)) - ((c <<< 8) - (c <<< 4));
+    // The raster origin (x=-320, y=-240) is accumulated with the pixel adders
+    // during blanking instead of four dedicated wide adders:
+    //   v=492: 320 steps with (c,s) = (-cos,-sin): x' += -cos, y' += +sin
+    //   v=493: 240 steps with (c,s) = (-sin, cos): x' += -sin, y' += -cos
+    //   v=494: copy the result to line_x/line_y, used as the v=0 line start.
+    // The result is bit-identical to the former combinational origin.
 
     // Counter-based visible area, independent of display_on latency.
     // Re-anchor at x=0 even if the controller registers its blanking signal.
     wire visible_xy = (h_count < 10'd640) && (v_count < 10'd480);
-    wire signed [18:0] dc = fast_mode ? (c <<< 1) : c;
-    wire signed [18:0] ds = fast_mode ? (s <<< 1) : s;
+    wire active_rows = (v_count < 10'd480);
+    wire step2 = fast_mode && active_rows;
+    wire signed [18:0] dc = step2 ? (c <<< 1) : c;
+    wire signed [18:0] ds = step2 ? (s <<< 1) : s;
     reg signed [18:0] line_x, line_y, pixel_x, pixel_y;
     // In 2x2 mode, odd scanlines reuse the preceding even line origin.
     wire repeat_line = fast_mode && v_count[0];
-    wire signed [18:0] start_x = (v_count == 10'd0) ? origin_x :
-                                  repeat_line ? line_x : line_x + ds;
-    wire signed [18:0] start_y = (v_count == 10'd0) ? origin_y :
-                                  repeat_line ? line_y : line_y + dc;
+    wire reuse_line = (v_count == 10'd0) || repeat_line;
+    wire signed [18:0] start_x = reuse_line ? line_x : line_x + ds;
+    wire signed [18:0] start_y = reuse_line ? line_y : line_y + dc;
     wire signed [18:0] rotated_x_q = (h_count == 10'd0) ? start_x : pixel_x;
     wire signed [18:0] rotated_y_q = (h_count == 10'd0) ? start_y : pixel_y;
+    wire origin_step = ((v_count == 10'd492) && (h_count < 10'd320)) ||
+                       ((v_count == 10'd493) && (h_count >= 10'd2) && (h_count < 10'd242));
     always @(posedge clk) begin
         if (!rst_n) begin
             line_x <= 19'sd0; line_y <= 19'sd0;
             pixel_x <= 19'sd0; pixel_y <= 19'sd0;
-        end else if (rotation_active && (v_count < 10'd480)) begin
-            if (h_count == 10'd0) begin
-                line_x <= start_x; line_y <= start_y;
-                pixel_x <= fast_mode ? start_x : start_x + c;
-                pixel_y <= fast_mode ? start_y : start_y - s;
-            end else if ((h_count < 10'd640) && (!fast_mode || h_count[0])) begin
-                pixel_x <= pixel_x + dc;
-                pixel_y <= pixel_y - ds;
+        end else if (active_rows) begin
+            if (rotation_active) begin
+                if (h_count == 10'd0) begin
+                    line_x <= start_x; line_y <= start_y;
+                    pixel_x <= fast_mode ? start_x : start_x + c;
+                    pixel_y <= fast_mode ? start_y : start_y - s;
+                end else if ((h_count < 10'd640) && (!fast_mode || h_count[0])) begin
+                    pixel_x <= pixel_x + dc;
+                    pixel_y <= pixel_y - ds;
+                end
             end
+        end else if ((v_count == 10'd491) && (h_count == 10'd2)) begin
+            pixel_x <= 19'sd0; pixel_y <= 19'sd0;
+        end else if (origin_step) begin
+            pixel_x <= pixel_x + dc;
+            pixel_y <= pixel_y - ds;
+        end else if ((v_count == 10'd494) && (h_count == 10'd2)) begin
+            line_x <= pixel_x; line_y <= pixel_y;
         end
     end
 
@@ -509,9 +544,14 @@ module tt_um_hexagon_vga (
 
     // Small outward-facing triangular sprite, using only add/subtract/compare.
     // Extend operands explicitly before signed arithmetic (Verilator lint).
-    wire signed [12:0] sx = $signed({{2{x[10]}}, x}) - $signed({{2{px[10]}}, px});
-    wire signed [12:0] sy = $signed({{2{y[10]}}, y}) - $signed({{2{py[10]}}, py});
-    reg signed [12:0] forward, side;
+    wire signed [12:0] sx_full = $signed({{2{x[10]}}, x}) - $signed({{2{px[10]}}, px});
+    wire signed [12:0] sy_full = $signed({{2{y[10]}}, y}) - $signed({{2{py[10]}}, py});
+    // The sprite fits in |sx|,|sy| <= 7: reject far pixels (|d| >= 16), then
+    // do the rotation/compare on 7 bits (|sums| < 32, no overflow).
+    wire near = (sx_full[12:4] == {9{sx_full[12]}}) && (sy_full[12:4] == {9{sy_full[12]}});
+    wire signed [6:0] sx = sx_full[6:0];
+    wire signed [6:0] sy = sy_full[6:0];
+    reg signed [6:0] forward, side;
     always @* begin
         case (orbit_sector(player_pos))
             3'd0: begin forward=sx;     side=sy;    end
@@ -522,9 +562,9 @@ module tt_um_hexagon_vga (
             default: begin forward=sx-sy; side=sx+sy; end
         endcase
     end
-    wire signed [12:0] side_mag = (side < 13'sd0) ? -side : side;
-    wire player_pixel = (forward >= -13'sd7) && (forward <= 13'sd7) &&
-                        (side_mag <= ((13'sd7 - forward) >>> 1));
+    wire signed [6:0] side_mag = (side < 7'sd0) ? -side : side;
+    wire player_pixel = near && (forward >= -7'sd7) && (forward <= 7'sd7) &&
+                        (side_mag <= ((7'sd7 - forward) >>> 1));
 
     // Three seven-segment positions: integer obstacle score.
     function [6:0] segments;

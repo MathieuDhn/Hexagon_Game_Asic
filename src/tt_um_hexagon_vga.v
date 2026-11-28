@@ -4,8 +4,8 @@
 // Inputs: ui_in[0] = counterclockwise, ui_in[1] = clockwise (active low).
 // ui_in[5] = invincibility (active high), can be changed during play.
 // Press either button to start; release both after losing, then press to retry.
-// Eight obstacle patterns, selected by LFSR in groups of three walls.
-// Speed in quarter-pixels/frame: 4..16 (1..4 px/frame), +1 every 5 seconds.
+// V5: classic and spiral rings, optional camera rotation on ui_in[6].
+// Speed in quarter-pixels/frame: 6..16 (1.5..4 px/frame), +1 every 5 seconds.
 // uio_out: elapsed whole seconds (0..99). Clock: 25 MHz.
 
 module tt_um_hexagon_vga (
@@ -51,11 +51,12 @@ module tt_um_hexagon_vga (
     reg [8:0] wall0, wall1, wall2;
     // A set bit means the corresponding 60-degree sector contains a wall.
     reg [5:0] mask0, mask1, mask2;
-    reg [2:0] pattern_kind, pattern_sector;
+    reg pattern_spiral;
+    reg [2:0] pattern_sector;
     reg [1:0] pattern_phase;
     reg spiral_reverse;
     // Q2 fixed-point speed; the fractional accumulator preserves subpixel steps.
-    localparam [4:0] START_SPEED_Q = 5'd4;
+    localparam [4:0] START_SPEED_Q = 5'd6;
     localparam [4:0] MAX_SPEED_Q = 5'd16;
     reg [4:0] speed_q;
     reg [1:0] speed_phase;
@@ -100,53 +101,25 @@ module tt_um_hexagon_vga (
     wire [8:0] next_wall1 = spawn1 ? (9'd300 + wall1 - step) : wall1 - step;
     wire [8:0] next_wall2 = spawn2 ? (9'd300 + wall2 - step) : wall2 - step;
 
-    // Random sector 0..5; all eight pattern IDs are valid.
+    // Each ring has exactly one open sector. Choose classic or spiral
+    // for each group of three rings. Spiral gaps move by 60 degrees per ring.
     wire [2:0] random_sector = (lfsr[2:0] >= 3'd6) ?
                                 lfsr[2:0] - 3'd6 : lfsr[2:0];
-    wire [2:0] random_pattern = lfsr[5:3];
-
-    function [5:0] rotate_mask;
-        input [5:0] base;
-        input [2:0] angle;
-        begin
-            case (angle)
-                3'd0: rotate_mask = base;
-                3'd1: rotate_mask = {base[4:0],base[5]};
-                3'd2: rotate_mask = {base[3:0],base[5:4]};
-                3'd3: rotate_mask = {base[2:0],base[5:3]};
-                3'd4: rotate_mask = {base[1:0],base[5:2]};
-                3'd5: rotate_mask = {base[0],base[5:1]};
-                default: rotate_mask = base;
-            endcase
-        end
-    endfunction
-
-    // One small mask generator shared by all three ring slots.
-    reg [5:0] base_mask;
+    wire random_spiral = lfsr[5];
+    reg [5:0] new_mask;
     always @* begin
-        case (pattern_kind)
-            3'd0: base_mask = 6'b111110; // single gap
-            3'd1: base_mask = 6'b111100; // two neighboring gaps
-            3'd2: base_mask = 6'b110110; // opposite gaps
-            3'd3: base_mask = 6'b101010; // alternating walls/gaps
-            3'd4: base_mask = 6'b000011; // only two adjacent walls
-            3'd5: base_mask = 6'b111110; // spiral (angle changes each ring)
-            3'd6: base_mask = 6'b111110; // zigzag (angle alternates)
-            3'd7: begin                 // funnel (3, 2, then 1 gap)
-                case (pattern_phase)
-                    2'd0: base_mask = 6'b111000;
-                    2'd1: base_mask = 6'b111100;
-                    default: base_mask = 6'b111110;
-                endcase
-            end
-            default: base_mask = 6'b111110;
+        case (pattern_sector)
+            3'd0: new_mask = 6'b111110;
+            3'd1: new_mask = 6'b111101;
+            3'd2: new_mask = 6'b111011;
+            3'd3: new_mask = 6'b110111;
+            3'd4: new_mask = 6'b101111;
+            3'd5: new_mask = 6'b011111;
+            default: new_mask = 6'b111110;
         endcase
     end
-    wire [5:0] new_mask = rotate_mask(base_mask, pattern_sector);
     wire [2:0] sector_plus1 = (pattern_sector == 3'd5) ? 3'd0 : pattern_sector + 3'd1;
     wire [2:0] sector_minus1 = (pattern_sector == 3'd0) ? 3'd5 : pattern_sector - 3'd1;
-    wire [2:0] sector_plus2 = (pattern_sector >= 3'd4) ? pattern_sector - 3'd4 : pattern_sector + 3'd2;
-    wire [2:0] sector_minus2 = (pattern_sector < 3'd2) ? pattern_sector + 3'd4 : pattern_sector - 3'd2;
 
     // Walls have thickness 12. Preserve the original center-sector collision
     // model, with radial margin. The same mask is used for drawing and hits.
@@ -168,11 +141,11 @@ module tt_um_hexagon_vga (
             restart_armed <= 1'b0;
             player_pos <= 5'd0;
             wall0 <= 9'd140; wall1 <= 9'd240; wall2 <= 9'd340;
-            mask0 <= 6'b111101; // initial single gap at sector 1
-            mask1 <= 6'b001111; // two adjacent gaps at sectors 4,5
-            mask2 <= 6'b101010; // alternating gaps
-            pattern_kind <= 3'd5; // first recycled group is a spiral
-            pattern_sector <= 3'd2;
+            mask0 <= 6'b111110; // initial spiral: gaps 0, 1, 2
+            mask1 <= 6'b111101;
+            mask2 <= 6'b111011;
+            pattern_spiral <= 1'b1; // continue the initial spiral
+            pattern_sector <= 3'd3;
             pattern_phase <= 2'd0;
             spiral_reverse <= 1'b0;
             speed_q <= START_SPEED_Q;
@@ -191,11 +164,11 @@ module tt_um_hexagon_vga (
                         restart_armed <= 1'b0;
                         player_pos <= 5'd0;
                         wall0 <= 9'd140; wall1 <= 9'd240; wall2 <= 9'd340;
-                        mask0 <= 6'b111101; // initial single gap at sector 1
-                        mask1 <= 6'b001111; // two adjacent gaps at sectors 4,5
-                        mask2 <= 6'b101010; // alternating gaps
-                        pattern_kind <= 3'd5; // first recycled group is a spiral
-                        pattern_sector <= 3'd2;
+                        mask0 <= 6'b111110; // initial spiral: gaps 0, 1, 2
+                        mask1 <= 6'b111101;
+                        mask2 <= 6'b111011;
+                        pattern_spiral <= 1'b1; // continue the initial spiral
+                        pattern_sector <= 3'd3;
                         pattern_phase <= 2'd0;
                         spiral_reverse <= 1'b0;
                         speed_q <= START_SPEED_Q;
@@ -215,17 +188,15 @@ module tt_um_hexagon_vga (
                     if (spawn) begin
                         if (pattern_phase == 2'd2) begin
                             pattern_phase <= 2'd0;
-                            pattern_kind <= random_pattern;
+                            pattern_spiral <= random_spiral;
                             pattern_sector <= random_sector;
                             spiral_reverse <= lfsr[6];
                         end else begin
                             pattern_phase <= pattern_phase + 2'd1;
-                            case (pattern_kind)
-                                3'd5: pattern_sector <= spiral_reverse ? sector_minus1 : sector_plus1;
-                                3'd6: pattern_sector <= (pattern_phase == 2'd0) ? sector_plus2 : sector_minus2;
-                                3'd7: pattern_sector <= pattern_sector; // keep funnel aligned
-                                default: pattern_sector <= random_sector;
-                            endcase
+                            if (pattern_spiral)
+                                pattern_sector <= spiral_reverse ? sector_minus1 : sector_plus1;
+                            else
+                                pattern_sector <= random_sector;
                         end
                     end
                     if (collision && !invincible) begin
@@ -250,9 +221,155 @@ module tt_um_hexagon_vga (
         end
     end
 
-    // Pixel coordinates relative to the center of the visible screen.
-    wire signed [10:0] x = $signed({1'b0, h_count}) - 11'sd320;
-    wire signed [10:0] y = $signed({1'b0, v_count}) - 11'sd240;
+    // Optional camera rotation: inverse transform of raster coordinates.
+    // Angle has 256 positions; one step/frame is about 84 degrees/second.
+    // Coefficients are signed Q8 (1.0 = 256). No hardware multipliers.
+    reg rotate_meta, rotate_sync;
+    reg rotation_active;
+    reg [7:0] camera_angle;
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            rotate_meta <= 1'b0;
+            rotate_sync <= 1'b0;
+            rotation_active <= 1'b0;
+            camera_angle <= 8'd0;
+        end else begin
+            rotate_meta <= ui_in[6];
+            rotate_sync <= rotate_meta;
+            // Only change angle in vertical blanking.
+            if (frame_tick) begin
+                rotation_active <= rotate_sync;
+                if (!rotate_sync || ((state != PLAYING) && any_pressed && restart_armed))
+                    camera_angle <= 8'd0;
+                else if (ena && state == PLAYING)
+                    camera_angle <= camera_angle + 8'd1;
+            end
+        end
+    end
+
+    function signed [9:0] quarter_sine;
+        input [6:0] index;
+        begin
+            case (index)
+                7'd0: quarter_sine = 10'sd0;
+                7'd1: quarter_sine = 10'sd6;
+                7'd2: quarter_sine = 10'sd13;
+                7'd3: quarter_sine = 10'sd19;
+                7'd4: quarter_sine = 10'sd25;
+                7'd5: quarter_sine = 10'sd31;
+                7'd6: quarter_sine = 10'sd38;
+                7'd7: quarter_sine = 10'sd44;
+                7'd8: quarter_sine = 10'sd50;
+                7'd9: quarter_sine = 10'sd56;
+                7'd10: quarter_sine = 10'sd62;
+                7'd11: quarter_sine = 10'sd68;
+                7'd12: quarter_sine = 10'sd74;
+                7'd13: quarter_sine = 10'sd80;
+                7'd14: quarter_sine = 10'sd86;
+                7'd15: quarter_sine = 10'sd92;
+                7'd16: quarter_sine = 10'sd98;
+                7'd17: quarter_sine = 10'sd104;
+                7'd18: quarter_sine = 10'sd109;
+                7'd19: quarter_sine = 10'sd115;
+                7'd20: quarter_sine = 10'sd121;
+                7'd21: quarter_sine = 10'sd126;
+                7'd22: quarter_sine = 10'sd132;
+                7'd23: quarter_sine = 10'sd137;
+                7'd24: quarter_sine = 10'sd142;
+                7'd25: quarter_sine = 10'sd147;
+                7'd26: quarter_sine = 10'sd152;
+                7'd27: quarter_sine = 10'sd157;
+                7'd28: quarter_sine = 10'sd162;
+                7'd29: quarter_sine = 10'sd167;
+                7'd30: quarter_sine = 10'sd172;
+                7'd31: quarter_sine = 10'sd177;
+                7'd32: quarter_sine = 10'sd181;
+                7'd33: quarter_sine = 10'sd185;
+                7'd34: quarter_sine = 10'sd190;
+                7'd35: quarter_sine = 10'sd194;
+                7'd36: quarter_sine = 10'sd198;
+                7'd37: quarter_sine = 10'sd202;
+                7'd38: quarter_sine = 10'sd206;
+                7'd39: quarter_sine = 10'sd209;
+                7'd40: quarter_sine = 10'sd213;
+                7'd41: quarter_sine = 10'sd216;
+                7'd42: quarter_sine = 10'sd220;
+                7'd43: quarter_sine = 10'sd223;
+                7'd44: quarter_sine = 10'sd226;
+                7'd45: quarter_sine = 10'sd229;
+                7'd46: quarter_sine = 10'sd231;
+                7'd47: quarter_sine = 10'sd234;
+                7'd48: quarter_sine = 10'sd237;
+                7'd49: quarter_sine = 10'sd239;
+                7'd50: quarter_sine = 10'sd241;
+                7'd51: quarter_sine = 10'sd243;
+                7'd52: quarter_sine = 10'sd245;
+                7'd53: quarter_sine = 10'sd247;
+                7'd54: quarter_sine = 10'sd248;
+                7'd55: quarter_sine = 10'sd250;
+                7'd56: quarter_sine = 10'sd251;
+                7'd57: quarter_sine = 10'sd252;
+                7'd58: quarter_sine = 10'sd253;
+                7'd59: quarter_sine = 10'sd254;
+                7'd60: quarter_sine = 10'sd255;
+                7'd61: quarter_sine = 10'sd255;
+                7'd62: quarter_sine = 10'sd256;
+                7'd63: quarter_sine = 10'sd256;
+                7'd64: quarter_sine = 10'sd256;
+                default: quarter_sine = 10'sd0;
+            endcase
+        end
+    endfunction
+
+    function signed [9:0] sin_q8;
+        input [7:0] angle;
+        reg [6:0] index;
+        reg signed [9:0] magnitude;
+        begin
+            index = angle[6] ? (7'd64 - {1'b0, angle[5:0]}) : {1'b0, angle[5:0]};
+            magnitude = quarter_sine(index);
+            sin_q8 = angle[7] ? -magnitude : magnitude;
+        end
+    endfunction
+
+    wire signed [9:0] sin_coeff = sin_q8(camera_angle);
+    wire signed [9:0] cos_coeff = sin_q8(camera_angle + 8'd64);
+    wire signed [18:0] s = {{9{sin_coeff[9]}}, sin_coeff};
+    wire signed [18:0] c = {{9{cos_coeff[9]}}, cos_coeff};
+
+    // x' = c*x + s*y, y' = -s*x + c*y (Q8).
+    // At the upper left corner, x=-320 and y=-240.
+    // 320 = 256+64; 240 = 256-16.
+    wire signed [18:0] origin_x = -((c <<< 8) + (c <<< 6)) - ((s <<< 8) - (s <<< 4));
+    wire signed [18:0] origin_y =  ((s <<< 8) + (s <<< 6)) - ((c <<< 8) - (c <<< 4));
+
+    // Incremental raster transform: +c,-s per pixel; +s,+c per line.
+    // Re-anchor at (0,0) each frame and at x=0 each line.
+    reg signed [18:0] line_x, line_y, pixel_x, pixel_y;
+    wire signed [18:0] start_x = (v_count == 10'd0) ? origin_x : line_x + s;
+    wire signed [18:0] start_y = (v_count == 10'd0) ? origin_y : line_y + c;
+    wire signed [18:0] rotated_x_q = (h_count == 10'd0) ? start_x : pixel_x;
+    wire signed [18:0] rotated_y_q = (h_count == 10'd0) ? start_y : pixel_y;
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            line_x <= 19'sd0; line_y <= 19'sd0;
+            pixel_x <= 19'sd0; pixel_y <= 19'sd0;
+        end else if (h_count == 10'd0) begin
+            line_x <= start_x; line_y <= start_y;
+            pixel_x <= start_x + c;
+            pixel_y <= start_y - s;
+        end else begin
+            pixel_x <= pixel_x + c;
+            pixel_y <= pixel_y - s;
+        end
+    end
+
+    // All playfield geometry, including the player, uses the same transform.
+    // The HUD continues to use h_count/v_count and never rotates.
+    wire signed [10:0] raw_x = $signed({1'b0, h_count}) - 11'sd320;
+    wire signed [10:0] raw_y = $signed({1'b0, v_count}) - 11'sd240;
+    wire signed [10:0] x = rotation_active ? $signed(rotated_x_q[18:8]) : raw_x;
+    wire signed [10:0] y = rotation_active ? $signed(rotated_y_q[18:8]) : raw_y;
     wire [10:0] ax = (x < 11'sd0) ? $unsigned(-x) : $unsigned(x);
     wire [10:0] ay = (y < 11'sd0) ? $unsigned(-y) : $unsigned(y);
     // Approximate sqrt(3) by 1.75 using shifts, not a multiplier.
@@ -381,5 +498,5 @@ module tt_um_hexagon_vga (
                      vs_q, blue[1], green[1], red[1]};
     assign uio_out = score;
     assign uio_oe = 8'hFF;
-    wire _unused_ok = &{1'b0, ui_in[7:6], ui_in[4:2], uio_in};
+    wire _unused_ok = &{1'b0, ui_in[7], ui_in[4:2], rotated_x_q[7:0], rotated_y_q[7:0], uio_in};
 endmodule

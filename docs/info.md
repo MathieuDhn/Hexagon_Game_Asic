@@ -9,11 +9,11 @@ You can also include images in this folder and reference them in the markdown. E
 
 ## How it works
 
-Explain how your project works
+just use the two IOs to turn the arrow
 
 ## How to test
 
-Explain how to use your project
+use IO1 or 2 to rotate in one direction or the other.
 
 ## External hardware
 
